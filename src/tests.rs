@@ -218,17 +218,47 @@ fn block_auc_close_to_elapid() {
     }
 }
 
+/// A fixed amount of arithmetic of the kind the fit does (dot products and exp over arrays the size
+/// of a training set), for timing the fit against this machine rather than against a clock.
+fn calibration_work() -> f64 {
+    let n = 50_000;
+    let a: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 / 1000.0).collect();
+    let mut b: Vec<f64> = (0..n).map(|i| ((i * 104_729) % 1000) as f64 / 1000.0 - 0.5).collect();
+    let mut s = 0.0;
+    for _ in 0..1600 {
+        let b = std::hint::black_box(&mut b);
+        for v in b.iter_mut() { *v = 1.0 / (1.0 + (-*v).exp()) - 0.5; }
+        s += a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f64>();
+    }
+    s
+}
+
+/// The oak fit should stay a few seconds natively. A fixed wall-clock budget fails on slow or busy
+/// machines (CI runners, tests run in parallel), so the fit is timed against a calibration workload
+/// in the same process, best of three rounds each, which cancels out the machine's speed and most
+/// of any load on it. Where the budget was set, the fit took about 8 times the calibration on a
+/// quiet machine and 11 on a heavily loaded one; 25 leaves room for runners that are slower at one
+/// kind of work than the other, and still catches a fit that has become three times slower.
 #[test]
 fn fit_is_fast() {
     let (clim, bg) = (now(), background());
     let c = &cases()[2];
     assert_eq!(c.name, "oak");
     let (x, y) = xy(&clim, &u32s(c.cells), &bg);
-    let t = std::time::Instant::now();
-    let _ = fit(&x, y.len(), D, &y);
-    let s = t.elapsed().as_secs_f64();
-    assert!(s < 5.0, "oak fit took {s:.2} s");
+    let (mut fit_s, mut cal_s) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        std::hint::black_box(calibration_work());
+        cal_s = cal_s.min(t.elapsed().as_secs_f64());
+        let t = std::time::Instant::now();
+        std::hint::black_box(fit(&x, y.len(), D, &y));
+        fit_s = fit_s.min(t.elapsed().as_secs_f64());
+    }
+    let ratio = fit_s / cal_s;
+    eprintln!("oak fit {fit_s:.2} s, calibration {cal_s:.3} s, ratio {ratio:.1}");
+    assert!(ratio < RATIO_BUDGET, "oak fit took {fit_s:.2} s, {ratio:.1} times the calibration (budget {RATIO_BUDGET})");
 }
+const RATIO_BUDGET: f64 = 25.0;
 
 #[test]
 fn auc_counts_ties_as_half() {
